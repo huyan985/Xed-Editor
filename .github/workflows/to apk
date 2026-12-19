@@ -1,0 +1,29 @@
+name: Build Community APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Build community debug APK
+        run: chmod +x ./gradlew && ./gradlew assembleCommunityDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xed-community-debug-apk
+          path: app/build/outputs/apk/community/debug/app-community-debug.apk
