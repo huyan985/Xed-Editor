@@ -1,29 +1,30 @@
-name: Xed-Editor Android Build
+name: Xed-Editor ARM64 Android Build
 
 on:
+  workflow_dispatch:
+
   push:
     branches:
       - main
     paths-ignore:
       - "**/*.md"
 
-  workflow_dispatch:
-
 permissions:
   contents: read
 
 concurrency:
-  group: xed-android-${{ github.ref }}
+  group: xed-android-arm64-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
-    name: Build Community Debug APK
+    name: Build ARM64 Community Debug APK
     runs-on: ubuntu-latest
     timeout-minutes: 120
 
     steps:
-      # 1. 获取源码及递归子模块
+
+      # 1. 获取源码及全部子模块
       - name: Checkout source
         uses: actions/checkout@v4
         with:
@@ -44,41 +45,43 @@ jobs:
         with:
           packages: platform-tools
 
-      # 4. 安装正确的 Android SDK 组件
+      # 4. 安装 Android SDK 组件
       - name: Install Android SDK components
         run: |
           sdkmanager --install \
             "platforms;android-37.0" \
             "cmake;3.22.1"
 
-          yes | sdkmanager --licenses
+          yes | sdkmanager --licenses || true
 
       # 5. 验证 Android SDK
       - name: Verify Android SDK
         run: |
-          echo "Checking Android SDK..."
+          echo "===== Android SDK ====="
 
           sdkmanager --list_installed
 
-          if [ ! -d "$ANDROID_HOME/platforms/android-37.0" ]; then
+          test -d "$ANDROID_HOME/platforms/android-37.0" || {
             echo "ERROR: Android SDK 37.0 missing"
             exit 1
-          fi
+          }
 
-          if [ ! -d "$ANDROID_HOME/cmake/3.22.1" ]; then
-            echo "ERROR: CMake missing"
+          test -d "$ANDROID_HOME/cmake/3.22.1" || {
+            echo "ERROR: CMake 3.22.1 missing"
             exit 1
-          fi
+          }
 
           echo "Android SDK verification successful."
 
-      # 6. 验证子模块
+      # 6. 检查 Git 子模块
       - name: Verify Git submodules
         run: |
+          echo "===== Git Submodules ====="
+
           git submodule status
 
           if git submodule status | grep -q '^-'; then
-            echo "ERROR: Git submodule not initialized"
+            echo "ERROR: Submodule not initialized"
             exit 1
           fi
 
@@ -88,47 +91,93 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      # 8. 检查 Java 环境
+      # 8. 检查编译环境
       - name: Check build environment
         run: |
-          java -version
           chmod +x gradlew
+
+          java -version
+
           ./gradlew --version
 
-      # 9. 编译 APK
-      - name: Build Community Debug APK
+      # 9. 创建 ARM64 ABI 筛选配置
+      - name: Configure ARM64 ABI
         run: |
-          ./gradlew assembleCommunityDebug \
+          cat > /tmp/arm64.init.gradle <<'EOF'
+          allprojects {
+              project.plugins.withId("com.android.application") {
+                  def androidComponents =
+                      project.extensions.getByName("androidComponents")
+
+                  androidComponents.finalizeDsl { androidDsl ->
+                      androidDsl.defaultConfig.ndk.abiFilters.clear()
+                      androidDsl.defaultConfig.ndk.abiFilters.add("arm64-v8a")
+                  }
+              }
+          }
+          EOF
+
+          echo "ARM64 ABI configuration created."
+
+      # 10. 编译 ARM64 APK
+      - name: Build ARM64 Community Debug APK
+        run: |
+          ./gradlew \
+            -I /tmp/arm64.init.gradle \
+            assembleCommunityDebug \
             --no-daemon \
             --stacktrace \
             --build-cache
 
-      # 10. 检查生成文件
-      - name: Verify APK output
+      # 11. 检查 APK
+      - name: Verify ARM64 APK
         run: |
-          echo "Checking APK..."
+          APK="app/build/outputs/apk/community/debug/app-community-debug.apk"
 
-          find app/build/outputs/apk \
-            -type f -name "*.apk" -print
+          if [ ! -f "$APK" ]; then
+            echo "ERROR: APK not found!"
 
-          APK_COUNT=$(find app/build/outputs/apk \
-            -type f -name "*.apk" | wc -l)
+            find app/build/outputs/apk \
+              -type f -name "*.apk" || true
 
-          if [ "$APK_COUNT" -eq 0 ]; then
-            echo "ERROR: No APK generated!"
             exit 1
           fi
 
-      # 11. 上传 APK
-      - name: Upload APK
+          echo "===== APK information ====="
+
+          ls -lh "$APK"
+
+          echo "===== Native libraries ====="
+
+          unzip -Z1 "$APK" | grep '^lib/.*\.so$' || true
+
+          BAD_LIBS=$(unzip -Z1 "$APK" \
+            | grep '^lib/.*\.so$' \
+            | grep -v '^lib/arm64-v8a/' || true)
+
+          if [ -n "$BAD_LIBS" ]; then
+            echo "ERROR: Unexpected native ABI:"
+            echo "$BAD_LIBS"
+            exit 1
+          fi
+
+          mkdir -p build-output
+
+          cp "$APK" \
+            build-output/Xed-Editor-Community-Debug-arm64-v8a.apk
+
+          echo "ARM64 APK verification completed."
+
+      # 12. 上传 ARM64 APK
+      - name: Upload ARM64 APK
         uses: actions/upload-artifact@v4
         with:
-          name: Xed-Editor-Community-Debug
-          path: app/build/outputs/apk/community/debug/*.apk
+          name: Xed-Editor-Community-Debug-ARM64
+          path: build-output/Xed-Editor-Community-Debug-arm64-v8a.apk
           if-no-files-found: error
           retention-days: 7
 
-      # 12. 编译失败诊断
+      # 13. 编译失败诊断
       - name: Build diagnostics
         if: failure()
         run: |
@@ -138,8 +187,9 @@ jobs:
           echo "===== Android SDK ====="
           sdkmanager --list_installed || true
 
-          echo "===== Submodules ====="
+          echo "===== Git Submodules ====="
           git submodule status || true
 
-          echo "===== Build outputs ====="
-          find app/build/outputs -type f 2>/dev/null || true
+          echo "===== APK outputs ====="
+          find app/build/outputs \
+            -type f 2>/dev/null || true
