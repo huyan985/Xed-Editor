@@ -1,29 +1,28 @@
-name: Xed-Editor ARM64 Android Build
+name: Xed-Editor Android Release Build
 
 on:
-  workflow_dispatch:
-
   push:
     branches:
       - main
     paths-ignore:
       - "**/*.md"
 
+  workflow_dispatch:
+
 permissions:
   contents: read
 
 concurrency:
-  group: xed-android-arm64-${{ github.ref }}
+  group: xed-android-release-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
-    name: Build ARM64 Community Debug APK
+    name: Build Community Release ARM64 APK
     runs-on: ubuntu-latest
     timeout-minutes: 120
 
     steps:
-
       # 1. 获取源码及全部子模块
       - name: Checkout source
         uses: actions/checkout@v4
@@ -45,67 +44,86 @@ jobs:
         with:
           packages: platform-tools
 
-      # 4. 安装 Android SDK 组件
+      # 4. 安装 Android SDK、NDK 和 CMake
       - name: Install Android SDK components
         run: |
           sdkmanager --install \
             "platforms;android-37.0" \
-            "cmake;3.22.1"
+            "cmake;4.1.2" \
+            "ndk;28.2.13676358"
 
-          yes | sdkmanager --licenses || true
-
-      # 5. 验证 Android SDK
+      # 5. 验证 SDK
       - name: Verify Android SDK
         run: |
-          echo "===== Android SDK ====="
-
           sdkmanager --list_installed
 
-          test -d "$ANDROID_HOME/platforms/android-37.0" || {
-            echo "ERROR: Android SDK 37.0 missing"
-            exit 1
-          }
+          test -d "$ANDROID_HOME/platforms/android-37.0"
+          test -d "$ANDROID_HOME/cmake/4.1.2"
+          test -d "$ANDROID_HOME/ndk/28.2.13676358"
 
-          test -d "$ANDROID_HOME/cmake/3.22.1" || {
-            echo "ERROR: CMake 3.22.1 missing"
-            exit 1
-          }
+          echo "Android SDK verification passed."
 
-          echo "Android SDK verification successful."
-
-      # 6. 检查 Git 子模块
+      # 6. 检查子模块
       - name: Verify Git submodules
         run: |
-          echo "===== Git Submodules ====="
-
           git submodule status
 
-          if git submodule status | grep -q '^-'; then
-            echo "ERROR: Submodule not initialized"
-            exit 1
-          fi
+          test -f soraX/settings.gradle.kts || \
+          test -f soraX/build.gradle.kts || \
+          test -f soraX/editor/build.gradle.kts
 
-          echo "Submodules verified."
+          echo "Submodule verification passed."
 
       # 7. 配置 Gradle
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      # 8. 检查编译环境
-      - name: Check build environment
+      # 8. 配置正式版签名密钥
+      - name: Prepare release signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          chmod +x gradlew
+          set -e
 
-          java -version
+          if [ -z "$KEYSTORE_BASE64" ] || \
+             [ -z "$KEYSTORE_PASSWORD" ] || \
+             [ -z "$KEY_ALIAS" ] || \
+             [ -z "$KEY_PASSWORD" ]; then
+            echo "::error::Release signing secrets are missing."
+            echo "Please configure KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS and KEY_PASSWORD."
+            exit 1
+          fi
 
-          ./gradlew --version
+          printf '%s' "$KEYSTORE_BASE64" | \
+            base64 --decode > /tmp/xed.keystore
 
-      # 9. 创建 ARM64 ABI 筛选配置
+          if [ ! -s /tmp/xed.keystore ]; then
+            echo "::error::Keystore file is empty."
+            exit 1
+          fi
+
+          cat > /tmp/signing.properties <<EOF
+          keyAlias=$KEY_ALIAS
+          keyPassword=$KEY_PASSWORD
+          storePassword=$KEYSTORE_PASSWORD
+          EOF
+
+          keytool -list \
+            -keystore /tmp/xed.keystore \
+            -storepass "$KEYSTORE_PASSWORD" \
+            -alias "$KEY_ALIAS"
+
+          echo "Release signing configuration prepared."
+
+      # 9. 配置 ARM64 ABI
       - name: Configure ARM64 ABI
         run: |
           cat > /tmp/arm64.init.gradle <<'EOF'
           allprojects {
-              project.plugins.withId("com.android.application") {
+              plugins.withId("com.android.application") {
                   def androidComponents =
                       project.extensions.getByName("androidComponents")
 
@@ -117,67 +135,82 @@ jobs:
           }
           EOF
 
-          echo "ARM64 ABI configuration created."
+      # 10. 检查构建环境
+      - name: Check build environment
+        run: |
+          java -version
+          chmod +x ./gradlew
+          ./gradlew --version
 
-      # 10. 编译 ARM64 APK
-      - name: Build ARM64 Community Debug APK
+      # 11. 编译正式版 ARM64 APK
+      - name: Build Community Release ARM64
         run: |
           ./gradlew \
             -I /tmp/arm64.init.gradle \
-            assembleCommunityDebug \
+            assembleCommunityRelease \
             --no-daemon \
             --stacktrace \
             --build-cache
 
-      # 11. 检查 APK
-      - name: Verify ARM64 APK
+      # 12. 检查 APK 并验证签名
+      - name: Verify Release APK
         run: |
-          APK="app/build/outputs/apk/community/debug/app-community-debug.apk"
+          set -e
 
-          if [ ! -f "$APK" ]; then
-            echo "ERROR: APK not found!"
+          echo "===== APK files ====="
 
-            find app/build/outputs/apk \
-              -type f -name "*.apk" || true
+          find app/build/outputs/apk \
+            -type f -name "*.apk" -print
 
-            exit 1
-          fi
+          APK=$(find app/build/outputs/apk/community/release \
+            -maxdepth 1 -type f -name "*.apk" | head -n 1)
 
-          echo "===== APK information ====="
-
-          ls -lh "$APK"
-
-          echo "===== Native libraries ====="
-
-          unzip -Z1 "$APK" | grep '^lib/.*\.so$' || true
-
-          BAD_LIBS=$(unzip -Z1 "$APK" \
-            | grep '^lib/.*\.so$' \
-            | grep -v '^lib/arm64-v8a/' || true)
-
-          if [ -n "$BAD_LIBS" ]; then
-            echo "ERROR: Unexpected native ABI:"
-            echo "$BAD_LIBS"
+          if [ -z "$APK" ]; then
+            echo "::error::Release APK not found."
             exit 1
           fi
 
           mkdir -p build-output
 
           cp "$APK" \
-            build-output/Xed-Editor-Community-Debug-arm64-v8a.apk
+            build-output/Xed-Editor-Community-Release-arm64-v8a.apk
 
-          echo "ARM64 APK verification completed."
+          APK_OUT="build-output/Xed-Editor-Community-Release-arm64-v8a.apk"
 
-      # 12. 上传 ARM64 APK
-      - name: Upload ARM64 APK
+          echo "===== APK signature ====="
+
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" \
+            -type f -name apksigner | sort -V | tail -n 1)
+
+          "$APKSIGNER" verify --verbose "$APK_OUT"
+
+          echo "===== APK native libraries ====="
+
+          unzip -Z1 "$APK_OUT" | \
+            grep -E '^lib/[^/]+/.*\.so$' || true
+
+          BAD_LIBS=$(unzip -Z1 "$APK_OUT" | \
+            grep -E '^lib/[^/]+/.*\.so$' | \
+            grep -v '^lib/arm64-v8a/' || true)
+
+          if [ -n "$BAD_LIBS" ]; then
+            echo "::error::Unexpected non-ARM64 native libraries:"
+            echo "$BAD_LIBS"
+            exit 1
+          fi
+
+          echo "Release APK verification passed."
+
+      # 13. 上传正式版 APK
+      - name: Upload Release APK
         uses: actions/upload-artifact@v4
         with:
-          name: Xed-Editor-Community-Debug-ARM64
-          path: build-output/Xed-Editor-Community-Debug-arm64-v8a.apk
+          name: Xed-Editor-Community-Release-arm64-v8a
+          path: build-output/Xed-Editor-Community-Release-arm64-v8a.apk
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 30
 
-      # 13. 编译失败诊断
+      # 14. 编译失败时输出诊断信息
       - name: Build diagnostics
         if: failure()
         run: |
@@ -187,9 +220,8 @@ jobs:
           echo "===== Android SDK ====="
           sdkmanager --list_installed || true
 
-          echo "===== Git Submodules ====="
+          echo "===== Submodules ====="
           git submodule status || true
 
           echo "===== APK outputs ====="
-          find app/build/outputs \
-            -type f 2>/dev/null || true
+          find app/build/outputs -type f 2>/dev/null || true
