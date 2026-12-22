@@ -1,29 +1,29 @@
-
 name: Xed-Editor Android Build
 
 on:
-  workflow_dispatch:
   push:
     branches:
       - main
     paths-ignore:
-      - "**.md"
+      - "**/*.md"
+
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: xed-android-build-${{ github.ref }}
+  group: xed-android-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
     name: Build Community Debug APK
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
 
     steps:
-      # 1. 获取完整源码及子模块
+      # 1. 获取源码及全部子模块
       - name: Checkout source
         uses: actions/checkout@v4
         with:
@@ -40,47 +40,55 @@ jobs:
 
       # 3. 配置 Android SDK
       - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          # 显式覆盖默认组件，避免请求已经下架的 tools
+          packages: platform-tools
 
-      # 4. 安装所需 SDK 组件
+      # 4. 安装项目需要的 SDK
       - name: Install Android SDK components
         run: |
           sdkmanager --install \
             "platforms;android-37" \
             "cmake;3.22.1"
 
-          yes | sdkmanager --licenses || true
-
-      # 5. 检查子模块
-      - name: Verify soraX submodule
+      # 5. 检查 SDK 环境
+      - name: Verify Android SDK
         run: |
-          echo "Checking soraX..."
+          echo "===== Android SDK ====="
+          sdkmanager --list_installed
 
-          if [ ! -f soraX/editor/build.gradle.kts ]; then
-            echo "ERROR: soraX submodule is missing!"
-            git submodule status
-            exit 1
-          fi
+          echo "===== SDK Platforms ====="
+          test -d "$ANDROID_HOME/platforms/android-37"
 
-          echo "soraX submodule OK"
+          echo "===== CMake ====="
+          test -d "$ANDROID_HOME/cmake/3.22.1"
 
-      # 6. 配置 Gradle
+          echo "Android SDK verification passed."
+
+      # 6. 检查子模块
+      - name: Verify Git submodules
+        run: |
+          git submodule status
+          test -f soraX/settings.gradle.kts || \
+          test -f soraX/build.gradle.kts || \
+          test -f soraX/editor/build.gradle.kts
+
+          echo "Submodule verification passed."
+
+      # 7. 配置 Gradle
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      # 7. 授予执行权限
-      - name: Grant execute permission
-        run: chmod +x gradlew
-
-      # 8. 检查构建环境
+      # 8. 检查 Java 和 Gradle
       - name: Check build environment
         run: |
           java -version
+          chmod +x gradlew
           ./gradlew --version
-          echo "ANDROID_HOME=$ANDROID_HOME"
 
-      # 9. 编译 Community Debug APK
-      - name: Build APK
+      # 9. 编译 Community Debug
+      - name: Build Community Debug APK
         run: |
           ./gradlew assembleCommunityDebug \
             --no-daemon \
@@ -88,39 +96,44 @@ jobs:
             --build-cache
 
       # 10. 检查 APK
-      - name: Verify APK
+      - name: Verify APK output
         run: |
-          APK="app/build/outputs/apk/community/debug/app-community-debug.apk"
+          echo "===== APK files ====="
 
-          if [ ! -f "$APK" ]; then
-            echo "APK not found!"
-            find app/build/outputs/apk -type f || true
+          find app/build/outputs/apk \
+            -type f -name "*.apk" -print
+
+          APK_COUNT=$(find app/build/outputs/apk \
+            -type f -name "*.apk" | wc -l)
+
+          if [ "$APK_COUNT" -eq 0 ]; then
+            echo "ERROR: No APK generated!"
             exit 1
           fi
 
-          ls -lh "$APK"
+          echo "APK generated successfully."
 
       # 11. 上传 APK
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: Xed-Editor-Community-Debug
-          path: app/build/outputs/apk/community/debug/app-community-debug.apk
+          path: app/build/outputs/apk/community/debug/*.apk
           if-no-files-found: error
           retention-days: 7
 
-      # 12. 编译失败时输出诊断信息
+      # 12. 编译失败时收集日志
       - name: Build diagnostics
         if: failure()
         run: |
-          echo "========== Java =========="
+          echo "===== Java ====="
           java -version || true
 
-          echo "========== Android SDK =========="
+          echo "===== SDK ====="
           sdkmanager --list_installed || true
 
-          echo "========== Submodules =========="
+          echo "===== Submodules ====="
           git submodule status || true
 
-          echo "========== Build outputs =========="
-          find app/build/outputs -maxdepth 5 -type f 2>/dev/null || true
+          echo "===== APK outputs ====="
+          find app/build/outputs -type f 2>/dev/null || true
