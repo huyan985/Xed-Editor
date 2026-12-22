@@ -1,4 +1,4 @@
-name: Xed-Editor Android Release Build
+name: Xed-Editor Android Release ARM64
 
 on:
   push:
@@ -23,7 +23,7 @@ jobs:
     timeout-minutes: 120
 
     steps:
-      # 1. 获取源码及全部子模块
+      # 1. 获取源码及子模块
       - name: Checkout source
         uses: actions/checkout@v4
         with:
@@ -44,22 +44,21 @@ jobs:
         with:
           packages: platform-tools
 
-      # 4. 安装 Android SDK、NDK 和 CMake
+      # 4. 安装 SDK 和 CMake
       - name: Install Android SDK components
         run: |
           sdkmanager --install \
             "platforms;android-37.0" \
-            "cmake;4.1.2" \
-            "ndk;28.2.13676358"
+            "cmake;3.22.1"
 
-      # 5. 验证 SDK
+      # 5. 检查 SDK
       - name: Verify Android SDK
         run: |
+          echo "===== Installed SDK ====="
           sdkmanager --list_installed
 
           test -d "$ANDROID_HOME/platforms/android-37.0"
-          test -d "$ANDROID_HOME/cmake/4.1.2"
-          test -d "$ANDROID_HOME/ndk/28.2.13676358"
+          test -d "$ANDROID_HOME/cmake/3.22.1"
 
           echo "Android SDK verification passed."
 
@@ -78,47 +77,39 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      # 8. 配置正式版签名密钥
-      - name: Prepare release signing
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+      # 8. 使用项目自带测试密钥配置 Release 签名
+      - name: Prepare temporary release signing
         run: |
           set -e
 
-          if [ -z "$KEYSTORE_BASE64" ] || \
-             [ -z "$KEYSTORE_PASSWORD" ] || \
-             [ -z "$KEY_ALIAS" ] || \
-             [ -z "$KEY_PASSWORD" ]; then
-            echo "::error::Release signing secrets are missing."
-            echo "Please configure KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS and KEY_PASSWORD."
+          echo "===== Checking test keystore ====="
+
+          if [ ! -f app/testkey.keystore ]; then
+            echo "::error::app/testkey.keystore not found."
+            echo "The project release build requires a temporary signing keystore."
             exit 1
           fi
 
-          printf '%s' "$KEYSTORE_BASE64" | \
-            base64 --decode > /tmp/xed.keystore
+          mkdir -p /tmp
 
-          if [ ! -s /tmp/xed.keystore ]; then
-            echo "::error::Keystore file is empty."
-            exit 1
-          fi
+          cp app/testkey.keystore /tmp/xed.keystore
 
-          cat > /tmp/signing.properties <<EOF
-          keyAlias=$KEY_ALIAS
-          keyPassword=$KEY_PASSWORD
-          storePassword=$KEYSTORE_PASSWORD
+          cat > /tmp/signing.properties <<'EOF'
+          keyAlias=testkey
+          keyPassword=testkey
+          storePassword=testkey
           EOF
+
+          echo "===== Verify keystore ====="
 
           keytool -list \
             -keystore /tmp/xed.keystore \
-            -storepass "$KEYSTORE_PASSWORD" \
-            -alias "$KEY_ALIAS"
+            -storepass testkey \
+            -alias testkey
 
-          echo "Release signing configuration prepared."
+          echo "Temporary release signing prepared."
 
-      # 9. 配置 ARM64 ABI
+      # 9. 配置 ARM64 架构
       - name: Configure ARM64 ABI
         run: |
           cat > /tmp/arm64.init.gradle <<'EOF'
@@ -142,7 +133,7 @@ jobs:
           chmod +x ./gradlew
           ./gradlew --version
 
-      # 11. 编译正式版 ARM64 APK
+      # 11. 编译 Community Release
       - name: Build Community Release ARM64
         run: |
           ./gradlew \
@@ -152,12 +143,12 @@ jobs:
             --stacktrace \
             --build-cache
 
-      # 12. 检查 APK 并验证签名
+      # 12. 检查 APK
       - name: Verify Release APK
         run: |
           set -e
 
-          echo "===== APK files ====="
+          echo "===== Find APK ====="
 
           find app/build/outputs/apk \
             -type f -name "*.apk" -print
@@ -166,7 +157,7 @@ jobs:
             -maxdepth 1 -type f -name "*.apk" | head -n 1)
 
           if [ -z "$APK" ]; then
-            echo "::error::Release APK not found."
+            echo "::error::Community Release APK not found."
             exit 1
           fi
 
@@ -177,14 +168,19 @@ jobs:
 
           APK_OUT="build-output/Xed-Editor-Community-Release-arm64-v8a.apk"
 
-          echo "===== APK signature ====="
+          echo "===== Verify signature ====="
 
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" \
             -type f -name apksigner | sort -V | tail -n 1)
 
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner not found."
+            exit 1
+          fi
+
           "$APKSIGNER" verify --verbose "$APK_OUT"
 
-          echo "===== APK native libraries ====="
+          echo "===== Check native libraries ====="
 
           unzip -Z1 "$APK_OUT" | \
             grep -E '^lib/[^/]+/.*\.so$' || true
@@ -194,14 +190,17 @@ jobs:
             grep -v '^lib/arm64-v8a/' || true)
 
           if [ -n "$BAD_LIBS" ]; then
-            echo "::error::Unexpected non-ARM64 native libraries:"
+            echo "::error::Unexpected non-ARM64 libraries:"
             echo "$BAD_LIBS"
             exit 1
           fi
 
           echo "Release APK verification passed."
 
-      # 13. 上传正式版 APK
+          echo "===== APK information ====="
+          ls -lh "$APK_OUT"
+
+      # 13. 上传 APK
       - name: Upload Release APK
         uses: actions/upload-artifact@v4
         with:
@@ -210,7 +209,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      # 14. 编译失败时输出诊断信息
+      # 14. 失败诊断
       - name: Build diagnostics
         if: failure()
         run: |
@@ -222,6 +221,9 @@ jobs:
 
           echo "===== Submodules ====="
           git submodule status || true
+
+          echo "===== Signing files ====="
+          ls -la /tmp/xed.keystore /tmp/signing.properties 2>/dev/null || true
 
           echo "===== APK outputs ====="
           find app/build/outputs -type f 2>/dev/null || true
